@@ -1,5 +1,5 @@
 # One image for the three Ouroboros containers on the Tower (see compose.yaml):
-# the Discord bot, the Ouroboros Media API (Cyan's backend + Spotify callback), and the media sync.
+# the Discord bot, the Ouroboros Media API (Cyan's backend), and the media sync.
 FROM python:3.12-slim
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /app
