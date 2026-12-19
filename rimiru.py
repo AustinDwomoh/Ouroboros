@@ -2,6 +2,7 @@
 Look am anime lover, I legit have a rimuru wallpaper in my room ok?  Don't judge me.
 """
 import json
+import os
 import ssl
 import re
 import asyncpg
@@ -37,7 +38,12 @@ class Rimiru:
         if cls._instance is not None:
             return cls._instance
 
-        ssl_ctx = ssl.create_default_context()
+        # PGSSLMODE=disable for a Postgres on a private network (the Tower's tower-net),
+        # anything else (default) verifies TLS like before.
+        if os.getenv("PGSSLMODE", "require").strip().lower() == "disable":
+            ssl_ctx = False
+        else:
+            ssl_ctx = ssl.create_default_context()
 
         pool = await asyncpg.create_pool(
             host=PGHOST,

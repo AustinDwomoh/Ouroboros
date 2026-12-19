@@ -1,0 +1,67 @@
+# Stack file for the Tower. The repo is cloned straight into /opt/stacks/ouroboros,
+# secrets go in /opt/stacks/ouroboros/.env (git-ignored; see .env.example).
+# Deploy: git pull && docker compose up -d --build
+x-ouroboros: &ouroboros
+  image: ouroboros:latest
+  env_file: .env
+  environment:
+    PGHOST: postgres
+    PGPORT: "5432"
+    PGSSLMODE: disable          # plain traffic inside tower-net
+  restart: unless-stopped
+  networks: [tower-net]
+
+services:
+  ouroboros-bot:
+    <<: *ouroboros
+    build: .
+    container_name: ouroboros-bot
+    command: ["python", "main.py"]
+    volumes:
+      - /data/ouroboros/logs:/app/logs
+    labels:
+      kuma.ouroboros.group.name: "Ouroboros"
+      kuma.ouroboros-bot.docker.name: "Ouroboros bot"
+      kuma.ouroboros-bot.docker.parent_name: "ouroboros"
+
+  ouroboros-api:
+    <<: *ouroboros
+    container_name: ouroboros-api
+    command: ["python", "callback_server.py"]
+    environment:
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGSSLMODE: disable
+      API_HOST: "0.0.0.0"       # the default 127.0.0.1 is unreachable from cloudflared
+      API_PORT: "8000"
+    depends_on: [ouroboros-bot] # same image; built by the bot service
+    labels:
+      kuma.ouroboros-api.docker.name: "Ouroboros Media API"
+      kuma.ouroboros-api.docker.parent_name: "ouroboros"
+      kuma.ouroboros-site.http.name: "Ouroboros API (Cyan backend)"
+      kuma.ouroboros-site.http.url: "https://ouroboros.austindwomoh.xyz/api/live"
+      kuma.ouroboros-site.http.parent_name: "ouroboros"
+
+  # Replaces the media_check.yaml GitHub Action: series every hour, movies every 12 hours.
+  ouroboros-media-sync:
+    <<: *ouroboros
+    container_name: ouroboros-media-sync
+    depends_on: [ouroboros-bot]
+    command:
+      - sh
+      - -c
+      - |
+        n=0
+        while true; do
+          python update_media.py --target series || echo "series sync failed"
+          [ $$((n % 12)) -eq 0 ] && { python update_media.py --target movies || echo "movie sync failed"; }
+          n=$$((n + 1))
+          sleep 3600
+        done
+    labels:
+      kuma.ouroboros-media-sync.docker.name: "Ouroboros media sync"
+      kuma.ouroboros-media-sync.docker.parent_name: "ouroboros"
+
+networks:
+  tower-net:
+    external: true

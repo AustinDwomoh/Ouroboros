@@ -1,0 +1,14 @@
+.git/
+.github/
+.vscode/
+.env
+.env.*
+ouroboros/
+__pycache__/
+*.pyc
+logs/
+errors/
+later/
+webguild/
+Pc/
+lapworld/
