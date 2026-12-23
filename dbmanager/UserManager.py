@@ -222,6 +222,108 @@ async def link_discord(user_id: int, discord_id: int) -> dict:
     return dict(row)
 
 
+async def delete_account(user_id: int) -> None:
+    """
+    Delete a Cyan account: personal lists, everything they did in shared lists, notifications,
+    push tokens, settings and their beta signup. The caller ends the sessions, which this module
+    doesn't know about.
+
+    Shared lists carry on for the other members: one they owned goes to a co-owner, else the
+    longest-standing member (as when an owner leaves); one with nobody else in it is deleted.
+
+    With Discord linked, the users row itself stays, stripped to the Discord ID, because the bot's
+    server levels and game scores hang off it and aren't part of Cyan.
+    """
+    conn = await Rimiru.shion()
+    async with conn.transaction() as tx:
+        user = await tx.fetchrow(
+            "SELECT discord_id, email FROM users WHERE id = $1 FOR UPDATE", user_id
+        )
+        if user is None:
+            raise LookupError("User not found")
+        await tx.execute(PROGRESS_TABLE)
+        await tx.execute(NOTIFICATIONS_SCHEMA)
+
+        # Lock their lists, so nobody joins, leaves or is promoted halfway through.
+        lists = await tx.fetch(
+            """
+            SELECT id, owner_id FROM shared_collections
+            WHERE owner_id = $1
+               OR id IN (SELECT collection_id FROM shared_collection_members WHERE user_id = $1)
+            ORDER BY id FOR UPDATE
+            """,
+            user_id,
+        )
+        for shared in lists:
+            successor = await tx.fetchval(
+                """
+                SELECT user_id FROM shared_collection_members
+                WHERE collection_id = $1 AND user_id <> $2
+                ORDER BY role = 'owner' DESC, role = 'admin' DESC, joined_at NULLS LAST, user_id
+                LIMIT 1
+                """,
+                shared["id"], user_id,
+            )
+            if successor is None:
+                # The rest of the list's tables cascade.
+                for table in ("shared_collection_items", "shared_collection_invites", "shared_collection_members"):
+                    await tx.execute(f"DELETE FROM {table} WHERE collection_id = $1", shared["id"])
+                await tx.execute("DELETE FROM shared_collections WHERE id = $1", shared["id"])
+                continue
+            if shared["owner_id"] == user_id:
+                await tx.execute(
+                    "UPDATE shared_collection_members SET role = 'owner' WHERE collection_id = $1 AND user_id = $2",
+                    shared["id"], successor,
+                )
+                await tx.execute(
+                    "UPDATE shared_collections SET owner_id = $2 WHERE id = $1", shared["id"], successor
+                )
+
+        # Titles they added and parties they planned belong to the group now, so to each list's owner.
+        for table, column in (("shared_collection_items", "added_by"), ("shared_watch_parties", "created_by")):
+            await tx.execute(
+                f"""
+                UPDATE {table} t SET {column} = c.owner_id
+                FROM shared_collections c WHERE c.id = t.collection_id AND t.{column} = $1
+                """,
+                user_id,
+            )
+        await tx.execute(
+            "DELETE FROM shared_collection_activity WHERE user_id = $1 OR target_user_id = $1", user_id
+        )
+        await tx.execute(
+            "DELETE FROM shared_collection_invites WHERE inviter_id = $1 OR invitee_id = $1", user_id
+        )
+        for table in (
+            "shared_collection_progress",
+            "shared_collection_votes",
+            "shared_collection_ratings",
+            "shared_collection_comments",
+            "shared_watch_party_rsvps",
+            "shared_collection_members",
+            "user_media",
+            "notifications",
+            "notification_prefs",
+            "push_tokens",
+        ):
+            await tx.execute(f"DELETE FROM {table} WHERE user_id = $1", user_id)
+        if user["email"]:
+            await tx.execute("DELETE FROM testers WHERE lower(email) = lower($1)", user["email"])
+
+        if user["discord_id"] is None:
+            await tx.execute("DELETE FROM users WHERE id = $1", user_id)
+        else:
+            # The name may be their Google one. The bot puts the Discord name back when they next use it.
+            await tx.execute(
+                """
+                UPDATE users SET google_sub = NULL, email = NULL, username = 'Discord user', updated_at = now()
+                WHERE id = $1
+                """,
+                user_id,
+            )
+    forget_discord_user(user["discord_id"])
+
+
 async def get_discord_id(user_id: int) -> int | None:
     conn = await Rimiru.shion()
     row = await conn.selectOne("users", columns=["discord_id"], filters={"id": user_id})
