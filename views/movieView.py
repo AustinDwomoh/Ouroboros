@@ -6,7 +6,7 @@ import discord
 from handle import handler
 from dbmanager.MovieManager import MovieManager
 from dbmanager.SharedCollectionManager import sharedCollectionManager
-from dbmanager import UserManager
+from dbmanager import NotificationManager, UserManager
 from constants import MediaType
 movieManager = MovieManager()
 from models import UserMedia
@@ -367,6 +367,7 @@ class SharedMediaSelectionView(discord.ui.View):
 
     async def _notify_members(self, interaction: discord.Interaction, result: dict):
         """DM the other collection members about the newly added media."""
+        NotificationManager.notify_later(NotificationManager.notify_item_added(self.user_id, result))
         others = [member_id for member_id in result["member_ids"] if member_id != self.user_id]
         if not others:
             return

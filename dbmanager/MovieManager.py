@@ -18,6 +18,7 @@ from handle import handler
 from discord.ext import  tasks
 from settings import BOT_MODE
 import task_schedule
+from dbmanager import NotificationManager
 import json
 
 # ============================================================================ #
@@ -555,13 +556,15 @@ class MovieManager:
     # ============================================================================ #
 
     
-    async def _active_media_users(self) -> list[dict]:
-        """users.id + discord_id of users with active media. Google-only users can't be DMed, so they're skipped."""
+    async def _active_media_users(self, include_app_only: bool = False) -> list[dict]:
+        """users.id + discord_id of users with active media. Google-only users can't be DMed, so
+        they're skipped unless include_app_only (their discord_id is None)."""
         conn = await Rimiru.shion()
         return await conn.select(
             table="user_media um JOIN users u ON u.id = um.user_id",
             columns=["DISTINCT um.user_id", "u.discord_id"],
-            raw_where="um.status IN ('watchlist','watching') AND u.discord_id IS NOT NULL",
+            raw_where="um.status IN ('watchlist','watching')"
+            + ("" if include_app_only else " AND u.discord_id IS NOT NULL"),
         )
 
     async def send_reminder_to_user(self, client, user_id: int, reminders: List[Series], semaphore: Semaphore):
@@ -661,8 +664,8 @@ class MovieManager:
         """Send reminders to users about upcoming episodes - PARALLEL VERSION"""
         conn = await Rimiru.shion()
         try:
-            # Get all users with active media
-            rows = await self._active_media_users()
+            # Get all users with active media. App-only users get the Cyan notification, not the DM.
+            rows = await self._active_media_users(include_app_only=True)
 
             if not rows:
                 handler.log_task(context="REMINDERS", message="No users to check", level="Skip")
@@ -682,7 +685,16 @@ class MovieManager:
                     reminders = [Series.from_db(dict(r)) for r in reminders]
 
                     if reminders:
-                        user_reminders.append((row["discord_id"], reminders))
+                        if row["discord_id"] is not None:
+                            user_reminders.append((row["discord_id"], reminders))
+                        titles = [r.title for r in reminders]
+                        more = f" and {len(titles) - 3} more" if len(titles) > 3 else ""
+                        await NotificationManager.notify(
+                            [user_id], "episodes",
+                            "New episodes this week" if len(titles) > 1 else f"New episode of {titles[0]} this week",
+                            ", ".join(titles[:3]) + more if len(titles) > 1 else "",
+                            "/home",
+                        )
                 except Exception as e:
                     handler.error_handle(e, context=f"fetch_reminders_{user_id}")
                     continue  

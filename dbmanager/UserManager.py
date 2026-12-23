@@ -8,6 +8,7 @@ import discord
 
 from rimiru import Rimiru
 from dbmanager.SharedCollectionManager import PROGRESS_TABLE
+from dbmanager.NotificationManager import SCHEMA as NOTIFICATIONS_SCHEMA
 
 # {discord_id: users.id}. users.id never changes for a row, so entries only
 # need clearing when accounts are merged.
@@ -193,6 +194,19 @@ async def link_discord(user_id: int, discord_id: int) -> dict:
         )
         await tx.execute("UPDATE shared_collection_invites SET invitee_id = $2 WHERE invitee_id = $1", G, D)
         await tx.execute("UPDATE shared_collection_invites SET inviter_id = $2 WHERE inviter_id = $1", G, D)
+
+        await tx.execute(NOTIFICATIONS_SCHEMA)
+        await tx.execute("UPDATE notifications SET user_id = $2 WHERE user_id = $1", G, D)
+        await tx.execute("UPDATE push_tokens SET user_id = $2 WHERE user_id = $1", G, D)
+        # G is the side with a Cyan account, so G's settings are the ones someone chose.
+        await tx.execute(
+            """
+            DELETE FROM notification_prefs WHERE user_id = $2
+              AND EXISTS (SELECT 1 FROM notification_prefs WHERE user_id = $1)
+            """,
+            G, D,
+        )
+        await tx.execute("UPDATE notification_prefs SET user_id = $2 WHERE user_id = $1", G, D)
 
         # Free google_sub's unique index before moving it onto D
         await tx.execute("DELETE FROM users WHERE id = $1", G)

@@ -467,8 +467,10 @@ class SharedCollectionManager:
             "media_id": media_id,
             "title": media["title"],
             "media_type": media["media_type"],
+            "collection_id": collection_id,
             "collection_name": collection_name,
             "member_ids": [member["user_id"] for member in members],
+            "added": not inserted.endswith(" 0"),  # False when it was already on the list
         }
 
     async def remove_item(self, collection_id: int, user_id: int, media_id: int) -> dict:

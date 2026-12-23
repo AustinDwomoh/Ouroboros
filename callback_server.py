@@ -17,7 +17,7 @@ import uvicorn
 from pydantic import BaseModel
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, HTTPException, Request, Security,Query
-from fastapi.responses import Response
+from fastapi.responses import HTMLResponse, Response
 from google.oauth2 import id_token as google_id_token
 from google.auth.transport import requests as google_requests
 from google.auth.exceptions import TransportError
@@ -30,7 +30,7 @@ from constants import MediaType
 from dbmanager.MovieManager import MovieManager
 from dbmanager.SharedCollectionManager import sharedCollectionManager
 from dbmanager.SharedExtrasManager import sharedExtrasManager
-from dbmanager import UserManager
+from dbmanager import NotificationManager, UserManager
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -121,7 +121,7 @@ async def session_google_sub(token: str) -> str | None:
 
 
 # Routes anyone may call without credentials. They must never return user data.
-PUBLIC_PATHS = {"/api/live", "/api/media/recent", "/api/testers"}
+PUBLIC_PATHS = {"/api/live", "/api/media/recent", "/api/testers", "/api/notifications/unsubscribe"}
 
 
 async def require_auth(
@@ -218,6 +218,7 @@ async def startup():
         await connection.execute(TESTERS_TABLE)
         await connection.execute(SESSIONS_TABLE)
     await sharedCollectionManager.ensure_tables()
+    await NotificationManager.ensure_tables()
 
 
 @app.on_event("shutdown")
@@ -304,6 +305,23 @@ class TesterSignupBody(BaseModel):
     email: str
     name: Optional[str] = None
     website: Optional[str] = None  # honeypot: hidden on the form, so only bots fill it in
+
+
+class LogoutBody(BaseModel):
+    push_token: Optional[str] = None
+
+
+class ReadNotificationsBody(BaseModel):
+    ids: list[int]
+
+
+class NotificationSettingsBody(BaseModel):
+    push: Optional[bool] = None
+    email: Optional[bool] = None
+
+
+class PushTokenBody(BaseModel):
+    token: str
 
 
 class LinkDiscordBody(BaseModel):
@@ -456,8 +474,12 @@ async def auth_google(caller: Caller = Depends(require_auth)):
 
 
 @app.post("/api/auth/logout")
-async def logout(caller: Caller = Depends(require_auth)):
-    """Revoke the session that made this call. Other devices stay signed in."""
+async def logout(body: Optional[LogoutBody] = None, caller: Caller = Depends(require_auth)):
+    """Revoke the session that made this call, and stop pushes to its device. Other devices stay signed in."""
+    if body and body.push_token and caller.kind == "app":
+        user_id = await UserManager.find_by_google_sub(caller.google["sub"])  # type: ignore
+        if user_id is not None:
+            await NotificationManager.delete_push_token(user_id, body.push_token)
     if caller.session:
         async with connect_db.pool.acquire() as connection:
             await connection.execute(
@@ -780,9 +802,13 @@ async def get_collection(collection_id: int, user_id: Optional[int] = None, me: 
 @app.post("/api/collections/{collection_id}/invites")
 async def invite(collection_id: int, body: InviteBody, me: int | None = Depends(current_user_id)):
     inviter_id = acting_user(me, body.inviter_id, "inviter_id")
-    return to_json(await run_shared(
+    created = await run_shared(
         sharedCollectionManager.invite(collection_id, inviter_id, body.invitee_id)
-    ))
+    )
+    NotificationManager.notify_later(
+        NotificationManager.notify_invite(collection_id, inviter_id, body.invitee_id)
+    )
+    return to_json(created)
 
 
 @app.get("/api/users/{user_id}/invites", dependencies=[Depends(ensure_self)])
@@ -811,9 +837,9 @@ async def add_item(collection_id: int, body: AddItemBody, me: int | None = Depen
         if not media or getattr(media, "id", None) is None:
             raise HTTPException(status_code=404, detail="Could not find that title on TMDB")
         media_id = media.id
-    return to_json(await run_shared(
-        sharedCollectionManager.add_item(collection_id, user_id, media_id)
-    ))
+    result = await run_shared(sharedCollectionManager.add_item(collection_id, user_id, media_id))
+    NotificationManager.notify_later(NotificationManager.notify_item_added(user_id, result))
+    return to_json(result)
 
 
 @app.post("/api/collections/{collection_id}/items/{media_id}/watched")
@@ -963,9 +989,10 @@ async def delete_collection(collection_id: int, user_id: Optional[int] = None, m
     """Owner only. Deletes the list for every member; personal lists are untouched."""
     user_id = acting_user(me, user_id, "user_id")
     result = await run_shared(sharedCollectionManager.delete_collection(collection_id, user_id))
-    asyncio.create_task(dm_users(
-        [m for m in result.pop("member_ids") if m != user_id],
-        f"The shared list **{result['name']}** was deleted by its owner.",
+    others = [m for m in result.pop("member_ids") if m != user_id]
+    asyncio.create_task(dm_users(others, f"The shared list **{result['name']}** was deleted by its owner."))
+    NotificationManager.notify_later(NotificationManager.notify(
+        others, "list_deleted", f"{result['name']} was deleted by its owner", "", "/shared"
     ))
     return result
 
@@ -1032,6 +1059,10 @@ async def nudge_member(collection_id: int, media_id: int, body: NudgeBody, me: i
         f"👋 **{n['nudger'] or 'Someone'}** nudged you to catch up on **{n['title']}** in "
         f"**{n['collection_name']}**. {APP_URL}/shared",
     ))
+    NotificationManager.notify_later(NotificationManager.notify(
+        [body.target_user_id], "nudge", f"{n['nudger'] or 'Someone'} nudged you to catch up on {n['title']}",
+        f"In {n['collection_name']}", f"/shared?collection={collection_id}",
+    ))
     return {"nudged": body.target_user_id}
 
 
@@ -1062,11 +1093,17 @@ async def create_party(collection_id: int, body: PartyBody, me: int | None = Dep
     ))
     when = int(party["starts_at"].timestamp())
     note = f"\n> {party['note']}" if party["note"] else ""
+    others = [m for m in party.pop("member_ids") if m != user_id]
     asyncio.create_task(dm_users(
-        [m for m in party.pop("member_ids") if m != user_id],
+        others,
         f"🍿 **{party['created_by_username'] or 'Someone'}** planned a watch party for **{party['title']}** "
         f"in **{party['collection_name']}** on <t:{when}:F> (<t:{when}:R>).{note}\n"
         f"Are you in? {APP_URL}/shared",
+    ))
+    NotificationManager.notify_later(NotificationManager.notify(
+        others, "party", f"Watch party: {party['title']}",
+        f"{party['created_by_username'] or 'Someone'} planned it in {party['collection_name']}. Are you in?",
+        f"/shared?collection={collection_id}", party["starts_at"],
     ))
     return to_json(party)
 
@@ -1081,6 +1118,65 @@ async def rsvp_party(party_id: int, body: RsvpBody, me: int | None = Depends(cur
 async def cancel_party(party_id: int, user_id: Optional[int] = None, me: int | None = Depends(current_user_id)):
     user_id = acting_user(me, user_id, "user_id")
     return await run_shared(sharedExtrasManager.cancel_party(party_id, user_id))
+
+
+# ============================================================================ #
+#                                 NOTIFICATIONS                                #
+# ============================================================================ #
+@app.get("/api/users/{user_id}/notifications", dependencies=[Depends(ensure_self)])
+async def get_notifications(user_id: int, limit: int = 50):
+    return to_json(await NotificationManager.inbox(user_id, limit))
+
+
+@app.get("/api/users/{user_id}/notifications/unread", dependencies=[Depends(ensure_self)])
+async def get_unread_notifications(user_id: int):
+    return {"unread": await NotificationManager.unread_count(user_id)}
+
+
+@app.post("/api/users/{user_id}/notifications/read", dependencies=[Depends(ensure_self)])
+async def read_notifications(user_id: int, body: ReadNotificationsBody):
+    await NotificationManager.mark_read(user_id, body.ids)
+    return {"unread": await NotificationManager.unread_count(user_id)}
+
+
+@app.get("/api/users/{user_id}/notification-settings", dependencies=[Depends(ensure_self)])
+async def get_notification_settings(user_id: int):
+    return await NotificationManager.get_settings(user_id)
+
+
+@app.patch("/api/users/{user_id}/notification-settings", dependencies=[Depends(ensure_self)])
+async def update_notification_settings(user_id: int, body: NotificationSettingsBody):
+    return await run_shared(NotificationManager.update_settings(user_id, body.push, body.email))
+
+
+@app.put("/api/users/{user_id}/push-token", dependencies=[Depends(ensure_self)])
+async def save_push_token(user_id: int, body: PushTokenBody):
+    await run_shared(NotificationManager.save_push_token(user_id, body.token))
+    return {"ok": True}
+
+
+# Public: opened from an email, where nobody is signed in; the token is the credential. GET only
+# shows a button, because mail scanners open every link. POST is also what mail apps' own
+# unsubscribe button calls (RFC 8058). The reply never says whether the token was real.
+_UNSUBSCRIBE_PAGE = """<!doctype html><meta name="viewport" content="width=device-width"><title>Cyan emails</title>
+<body style="font-family:sans-serif;max-width:480px;margin:64px auto;padding:0 24px">{}</body>"""
+
+
+@app.get("/api/notifications/unsubscribe", response_class=HTMLResponse)
+async def unsubscribe_page():
+    # The form posts back to this same URL, token included.
+    return _UNSUBSCRIBE_PAGE.format(
+        '<h1>Stop Cyan emails?</h1><form method="post"><button style="font-size:16px;padding:12px 24px">'
+        "Unsubscribe</button></form>"
+    )
+
+
+@app.post("/api/notifications/unsubscribe", response_class=HTMLResponse)
+async def unsubscribe(token: str = ""):
+    await NotificationManager.unsubscribe_email(token)
+    return _UNSUBSCRIBE_PAGE.format(
+        "<h1>You're unsubscribed</h1><p>You can turn emails back on in Cyan's Settings.</p>"
+    )
 
 if __name__ == "__main__":
     # Bound to localhost; nginx terminates TLS for the public domain and proxies here.
