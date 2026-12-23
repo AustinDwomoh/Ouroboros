@@ -488,6 +488,20 @@ async def logout(body: Optional[LogoutBody] = None, caller: Caller = Depends(req
     return {"ok": True}
 
 
+@app.delete("/api/users/{user_id}", dependencies=[Depends(ensure_self)])
+async def delete_account(user_id: int, caller: Caller = Depends(require_auth)):
+    """Delete the caller's account for good and sign it out everywhere. Only its owner can, not the bot."""
+    if caller.kind != "app":
+        raise HTTPException(status_code=403, detail="Only the account's owner can delete it")
+    try:
+        await UserManager.delete_account(user_id)
+    except LookupError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    async with connect_db.pool.acquire() as connection:
+        await connection.execute("DELETE FROM app_sessions WHERE google_sub = $1", caller.google["sub"])  # type: ignore
+    return {"deleted": True}
+
+
 async def _discord_identity(body: LinkDiscordBody) -> dict:
     """Redeem the app's OAuth code (PKCE) for the Discord user it was issued to."""
     if not DISCORD_CLIENT_ID or not DISCORD_CLIENT_SECRET:
