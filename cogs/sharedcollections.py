@@ -8,7 +8,7 @@ from handle import handler
 from dbmanager.MovieManager import MovieManager
 from dbmanager.SharedCollectionManager import sharedCollectionManager
 from dbmanager.SharedExtrasManager import sharedExtrasManager
-from dbmanager import UserManager
+from dbmanager import NotificationManager, UserManager
 from constants import MediaType
 from views.movieView import SharedMediaSelectionView, create_selection_embed
 
@@ -82,6 +82,11 @@ class SharedCollections(commands.Cog):
                     f"⏰ Watch party for **{party['title']}** in **{party['collection_name']}** "
                     f"starts <t:{when}:R> (<t:{when}:t>).{note}",
                 )
+                await NotificationManager.notify(
+                    party["user_ids"], "party_reminder", f"Starting soon: {party['title']}",
+                    f"Watch party in {party['collection_name']}",
+                    f"/shared?collection={party['collection_id']}", party["starts_at"],
+                )
         except Exception as error:
             handler.error_handle(error, context="party_reminders")
 
@@ -129,11 +134,12 @@ class SharedCollections(commands.Cog):
                 raise ValueError("Collection not found")
             if user.bot:
                 raise ValueError("Bots can't join shared collections")
-            invite = await sharedCollectionManager.invite(
-                collection_id,
-                await UserManager.uid(interaction),
-                # Creates a users row if the invitee has never used the bot
-                await UserManager.resolve_discord_user(user),
+            inviter_id = await UserManager.uid(interaction)
+            # Creates a users row if the invitee has never used the bot
+            invitee_id = await UserManager.resolve_discord_user(user)
+            invite = await sharedCollectionManager.invite(collection_id, inviter_id, invitee_id)
+            NotificationManager.notify_later(
+                NotificationManager.notify_invite(collection_id, inviter_id, invitee_id)
             )
             await interaction.followup.send(f"Invitation sent to {user.mention}.")
             try:
@@ -412,6 +418,7 @@ class SharedCollections(commands.Cog):
     async def notify_new_item(self, interaction: discord.Interaction, result: dict):
         """DM the other members as soon as new media is added, so they see it instantly."""
         actor_id = await UserManager.uid(interaction)
+        NotificationManager.notify_later(NotificationManager.notify_item_added(actor_id, result))
         others = [member_id for member_id in result["member_ids"] if member_id != actor_id]
         if not others:
             return
