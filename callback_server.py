@@ -2,6 +2,7 @@ import os
 import sys
 import time
 import asyncio
+import hashlib
 import secrets
 import dataclasses
 import json
@@ -57,7 +58,8 @@ _verified_tokens: dict[str, dict] = {}
 @dataclasses.dataclass
 class Caller:
     kind: Literal["bot", "app", "public"]
-    google: dict | None = None  # verified Google ID token claims (app callers only)
+    google: dict | None = None  # who the app caller is: Google ID token claims, or just {"sub"} for a session
+    session: str | None = None  # the app session token, when that is what authenticated the call
 
 
 def _verify_google_token(token: str) -> dict:
@@ -66,6 +68,56 @@ def _verify_google_token(token: str) -> dict:
     if claims.get("aud") not in GOOGLE_CLIENT_IDS:
         raise ValueError("Token was not issued for this app")
     return claims
+
+
+# ---- App sessions ----
+# Google ID tokens die after an hour, so POST /api/auth/google trades one for our own token.
+# Only its hash is stored. Keyed on google_sub, not users.id, because linking Discord can change the id.
+SESSION_PREFIX = "cyan_"
+SESSION_DAYS = 90  # of inactivity: using the app pushes the expiry back
+SESSIONS_TABLE = """
+CREATE TABLE IF NOT EXISTS app_sessions (
+    token_hash TEXT PRIMARY KEY,
+    google_sub TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL
+)
+"""
+
+
+def _hash_session(token: str) -> str:
+    return hashlib.sha256(token.encode()).hexdigest()
+
+
+async def create_session(google_sub: str) -> str:
+    token = SESSION_PREFIX + secrets.token_urlsafe(32)
+    async with connect_db.pool.acquire() as connection:
+        await connection.execute("DELETE FROM app_sessions WHERE expires_at <= now()")
+        await connection.execute(
+            "INSERT INTO app_sessions (token_hash, google_sub, expires_at) "
+            "VALUES ($1, $2, now() + make_interval(days => $3))",
+            _hash_session(token), google_sub, SESSION_DAYS,
+        )
+    return token
+
+
+async def session_google_sub(token: str) -> str | None:
+    """The google_sub a live session belongs to, or None. Renews the session at most once a day."""
+    token_hash = _hash_session(token)
+    async with connect_db.pool.acquire() as connection:
+        row = await connection.fetchrow(
+            "SELECT google_sub, expires_at < now() + make_interval(days => $2) AS renew "
+            "FROM app_sessions WHERE token_hash = $1 AND expires_at > now()",
+            token_hash, SESSION_DAYS - 1,
+        )
+        if row is None:
+            return None
+        if row["renew"]:
+            await connection.execute(
+                "UPDATE app_sessions SET expires_at = now() + make_interval(days => $2) WHERE token_hash = $1",
+                token_hash, SESSION_DAYS,
+            )
+    return row["google_sub"]
 
 
 # Routes anyone may call without credentials. They must never return user data.
@@ -77,7 +129,8 @@ async def require_auth(
     x_api_key: str | None = Security(api_key_header),
     bearer: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
 ) -> Caller:
-    """The bot authenticates with the shared X-API-Key; the app with a Google ID token (Authorization: Bearer)."""
+    """The bot authenticates with the shared X-API-Key; the app with Authorization: Bearer, carrying
+    its session token or a Google ID token (at sign-in, and from app versions without sessions)."""
     if request.url.path in PUBLIC_PATHS:
         return Caller(kind="public")
     if x_api_key:
@@ -89,6 +142,11 @@ async def require_auth(
 
     if not bearer:
         raise HTTPException(status_code=401, detail="Missing credentials")
+    if bearer.credentials.startswith(SESSION_PREFIX):
+        google_sub = await session_google_sub(bearer.credentials)
+        if google_sub is None:
+            raise HTTPException(status_code=401, detail="Session expired")
+        return Caller(kind="app", google={"sub": google_sub}, session=bearer.credentials)
     if not GOOGLE_CLIENT_IDS:
         raise HTTPException(status_code=500, detail="GOOGLE_CLIENT_IDS is not configured on the server")
 
@@ -158,6 +216,7 @@ async def startup():
     connect_db = await Rimiru.shion()
     async with connect_db.pool.acquire() as connection:
         await connection.execute(TESTERS_TABLE)
+        await connection.execute(SESSIONS_TABLE)
     await sharedCollectionManager.ensure_tables()
 
 
@@ -381,14 +440,30 @@ async def live():
 # ============================================================================ #
 @app.post("/api/auth/google")
 async def auth_google(caller: Caller = Depends(require_auth)):
-    """Exchange a verified Google ID token for the app's users.id, creating the user on first login."""
-    if caller.kind != "app":
+    """Exchange a verified Google ID token for a session and users.id, creating the user on first login."""
+    if caller.kind != "app" or caller.session:
         raise HTTPException(status_code=400, detail="Send a Google ID token as Authorization: Bearer")
     claims = caller.google or {}
     email = claims.get("email")
     username = claims.get("name") or (email.split("@")[0] if email else None) or "user"
     user = await UserManager.get_or_create_google_user(claims["sub"], email, username)
-    return {"user_id": user["id"], "username": user["username"], "discord_linked": user["discord_id"] is not None}
+    return {
+        "user_id": user["id"],
+        "username": user["username"],
+        "discord_linked": user["discord_id"] is not None,
+        "session_token": await create_session(claims["sub"]),
+    }
+
+
+@app.post("/api/auth/logout")
+async def logout(caller: Caller = Depends(require_auth)):
+    """Revoke the session that made this call. Other devices stay signed in."""
+    if caller.session:
+        async with connect_db.pool.acquire() as connection:
+            await connection.execute(
+                "DELETE FROM app_sessions WHERE token_hash = $1", _hash_session(caller.session)
+            )
+    return {"ok": True}
 
 
 async def _discord_identity(body: LinkDiscordBody) -> dict:
